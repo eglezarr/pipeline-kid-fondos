@@ -1,0 +1,128 @@
+name: Retirar la infraestructura (Terraform destroy)
+
+# Borra de AWS todo lo que despliegan los workflows de este repositorio, en orden inverso:
+#   1. infra/servicios: funciones Lambda, Step Functions, ejecución mensual, API y aplicación web.
+#   2. infra/: bucket de datos (con su contenido), Aurora y repositorios de imágenes.
+# Después comprueba que no queda ningún recurso del proyecto.
+# Solo se lanza a mano (Run workflow), escribiendo "destruir" como confirmación. No se puede deshacer.
+# El arranque (infra/bootstrap: rol de GitHub y bucket del estado) no se borra aquí, porque este
+# workflow lo necesita para entrar en AWS: se retira después desde CloudShell.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmacion:
+        description: 'Escribe "destruir" para confirmar (no se puede deshacer)'
+        required: true
+        type: string
+
+permissions:
+  id-token: write # necesario para OIDC
+  contents: read
+
+# Nunca a la vez que otra ejecución de Terraform sobre los mismos estados
+concurrency:
+  group: terraform-principal
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-3
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  destruir:
+    name: Terraform destroy
+    if: inputs.confirmacion == 'destruir'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+
+      - name: Nombre del bucket del estado
+        # Mismo cálculo que infra/bootstrap/arrancar.sh: hash del ID de la cuenta
+        run: |
+          cuenta=$(aws sts get-caller-identity --query Account --output text)
+          sufijo=$(printf '%s' "$cuenta" | sha256sum | cut -c1-8)
+          echo "TF_STATE_BUCKET=pipeline-kid-tfstate-${sufijo}" >> "$GITHUB_ENV"
+
+      - name: Servicios (Lambdas, Step Functions, API y aplicación)
+        working-directory: infra/servicios
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="region=${AWS_REGION}"
+          terraform destroy -input=false -auto-approve
+
+      - name: Base (bucket de datos, Aurora y repositorios de imágenes)
+        working-directory: infra
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="region=${AWS_REGION}"
+          terraform destroy -input=false -auto-approve
+
+      - name: Comprobar que no queda nada del proyecto
+        run: |
+          # ECS retira el balanceador de la aplicación en segundo plano: se espera hasta 10 minutos
+          for intento in $(seq 1 20); do
+            balanceadores=$(aws elbv2 describe-load-balancers --query "LoadBalancers[].LoadBalancerName" --output text)
+            [ -z "$balanceadores" ] && break
+            echo "Quedan balanceadores ($balanceadores); nueva comprobación en 30 s"
+            sleep 30
+          done
+
+          quedan=0
+          comprobar() {  # descripción y comando que lista lo que queda (vacío si no queda nada)
+            local descripcion=$1
+            shift
+            local salida
+            if ! salida=$("$@" 2>&1); then
+              echo "::warning::No se ha podido comprobar: ${descripcion}"
+              echo "$salida"
+              return
+            fi
+            if [ -n "$salida" ] && [ "$salida" != "None" ]; then
+              echo "QUEDA (${descripcion}): ${salida}"
+              quedan=1
+            else
+              echo "ok: no quedan ${descripcion}"
+            fi
+          }
+
+          comprobar "funciones Lambda" aws lambda list-functions \
+            --query "Functions[?starts_with(FunctionName, 'pipeline-kid')].FunctionName" --output text
+          comprobar "máquinas de estado" aws stepfunctions list-state-machines \
+            --query "stateMachines[?starts_with(name, 'pipeline-kid')].name" --output text
+          comprobar "ejecuciones programadas" aws scheduler list-schedules --name-prefix pipeline-kid \
+            --query "Schedules[].Name" --output text
+          comprobar "clústeres de ECS" aws ecs describe-clusters --clusters pipeline-kid \
+            --query "clusters[?status=='ACTIVE'].clusterName" --output text
+          comprobar "balanceadores de carga" aws elbv2 describe-load-balancers \
+            --query "LoadBalancers[].LoadBalancerName" --output text
+          comprobar "clústeres de Aurora" aws rds describe-db-clusters \
+            --query "DBClusters[?starts_with(DBClusterIdentifier, 'pipeline-kid')].DBClusterIdentifier" --output text
+          comprobar "repositorios de imágenes" aws ecr describe-repositories \
+            --query "repositories[?starts_with(repositoryName, 'pipeline-kid')].repositoryName" --output text
+          comprobar "buckets de datos" aws s3api list-buckets \
+            --query "Buckets[?starts_with(Name, 'pipeline-kid-datos')].Name" --output text
+          comprobar "grupos de logs de Lambda" aws logs describe-log-groups \
+            --log-group-name-prefix /aws/lambda/pipeline-kid --query "logGroups[].logGroupName" --output text
+          comprobar "grupos de logs de la aplicación" aws logs describe-log-groups \
+            --log-group-name-prefix /aws/ecs/pipeline-kid --query "logGroups[].logGroupName" --output text
+          comprobar "IP elásticas" aws ec2 describe-addresses --query "Addresses[].PublicIp" --output text
+
+          if [ "$quedan" -eq 1 ]; then
+            echo "::error::Quedan recursos del proyecto en AWS (ver arriba)"
+            exit 1
+          fi
+          echo "No queda ningún recurso de los servicios ni de la base del proyecto."
